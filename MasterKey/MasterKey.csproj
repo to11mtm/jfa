@@ -1,0 +1,16 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>netstandard2.0</TargetFramework>
+        <LangVersion>default</LangVersion>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <PackageReference Include="jose-jwt" Version="5.0.0" />
+      <PackageReference Include="MessagePack.Annotations" Version="2.5.140" />
+      <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="7.0.10" />
+      <PackageReference Include="NATS.Client.Core" Version="2.3.3" />
+      <PackageReference Include="NATS.Client.KeyValueStore" Version="2.3.3" />
+    </ItemGroup>
+
+</Project>

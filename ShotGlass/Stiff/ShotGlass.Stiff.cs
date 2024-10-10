@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
@@ -10,8 +11,6 @@ using Akka.Actor;
 using Akka.Actor.Setup;
 using Akka.Streams;
 using Akka.Streams.Dsl;
-using Akka.Streams.Stage;
-using Akka.Streams.Supervision;
 using LanguageExt;
 using LinqToDB;
 using LinqToDB.Concurrency;
@@ -19,7 +18,8 @@ using LinqToDB.Data;
 using LinqToDB.Expressions;
 using LinqToDB.Mapping;
 using LinqToDB.Tools;
-using Directive = Akka.Streams.Supervision.Directive;
+using MessagePack;
+
 // ReSharper disable PrivateFieldCanBeConvertedToLocalVariable
 // ReSharper disable RedundantArgumentDefaultValue
 // ReSharper disable RedundantDefaultMemberInitializer
@@ -32,8 +32,33 @@ using Directive = Akka.Streams.Supervision.Directive;
 // To that end, It's best to start such a project with the storage layer...
 // So, this is a 'Small Part' of Venti...
 // Thus, the name ShotGlass.
+
+namespace System.Runtime.CompilerServices
+{
+    internal sealed class IsExternalInit{}
+}
 namespace GlutenFree.ShotGlass.Stiff
 {
+    public interface IPublishRequest
+    {
+        SequencedEntity EntityInfo { get; }
+    }
+    public interface ISequencedTypedMessage
+    {
+        string RType { get; }
+        string RKey { get; }
+        long Sequence { get; }
+        string Serializer { get; }
+        string Descriptor { get; }
+        ReadOnlyMemory<byte> Data { get; }
+        
+        IReadOnlyDictionary<string, string> Headers { get; }
+    }
+
+    public interface ISequencedTypedMessage<T> : ISequencedTypedMessage
+    {
+        T MainData { get; }
+    }
     /// <summary>
     /// This class must be implemented to store the attributes
     /// an implementation sees fit.
@@ -67,8 +92,7 @@ namespace GlutenFree.ShotGlass.Stiff
         [Column(SkipOnInsert= true)]
         public virtual long RInsertTimestamp {get; set; } 
     }
-    
-    
+
     public class BatchFlowControl
     {
         public class Continue : BatchFlowControl
@@ -123,6 +147,193 @@ namespace GlutenFree.ShotGlass.Stiff
         {
             return new WriteQueueSet<T>(entry);
         }
+    }
+
+    public enum SequenceState
+    {
+        NotInitted,
+        Initted,
+    }
+
+    public record SequencedEntity(string RType, string RKey);
+    public class SequencingBartenderHandlerBase<TPubReq,T>
+        where T : TypedKeyedSequencedRow
+    where TPubReq : IPublishRequest
+    {
+        protected readonly Bartender<T> _bartender;
+        protected SequenceState _seqState;
+        protected long currentSeq;
+        protected readonly SequencedEntity Self;
+
+        public SequencingBartenderHandlerBase(Bartender<T> bartender, SequencedEntity self)
+        {
+            Self = self;
+            _bartender = bartender;
+            _seqState = SequenceState.NotInitted;
+        }
+
+        public async ValueTask<long> CurrentSequenceSelf(CancellationToken token = default)
+        {
+            if (_seqState == SequenceState.NotInitted)
+            {
+                currentSeq =  await _bartender.SequenceGetter.GetSequenceFor(Self.RType, Self.RKey, token);
+                _seqState = SequenceState.Initted;
+            }
+
+            return currentSeq;
+        }
+
+        public virtual T PubReqToRecord(TPubReq req)
+        {
+            return (T)(object)req;
+        }
+    }
+
+    public abstract class SequencingBartenderHandlerMultiOut<TPubReq, T>
+        : SequencingBartenderHandlerBase<TPubReq, T>
+        where T : TypedKeyedSequencedRow
+        where TPubReq : IPublishRequest
+    {
+        private readonly ConcurrentDictionary<SequencedEntity, long> _entries = new();
+        public SequencingBartenderHandlerMultiOut(Bartender<T> bartender, SequencedEntity self) : base(bartender, self)
+        {
+            
+        }
+
+        public async ValueTask PublishMessagesAsync(IReadOnlyList<TPubReq> requests, CancellationToken token = default)
+        {
+            if (_seqState == SequenceState.NotInitted)
+            {
+                await ReInit(token);
+            }
+            var outVars = new List<T>(requests.Count);
+            foreach (var r in requests)
+            {
+                var rec = PubReqToRecord(r);
+                if (r.EntityInfo == Self)
+                {
+                    rec.RSequenceNum = ++currentSeq;   
+                }
+                else
+                {
+                    rec.RSequenceNum = _entries.AddOrUpdate(r.EntityInfo, 1, static (a, b) => b + 1);
+                }
+                outVars.Add(rec);
+            }
+
+            await _bartender.Writer.WriteAsync(outVars, token);
+            await PostWriteSuccess(outVars, token);
+        }
+
+        protected virtual ValueTask PostWriteSuccess(IReadOnlyList<T> outVars, CancellationToken token)
+        {
+            return new ValueTask();
+        }
+
+        protected virtual async Task RefreshOthers(CancellationToken token = default)
+        {
+            _entries.Clear();
+            var rec =  (await _bartender.Reader.RunQuery(Self.RType,Self.RKey,currentSeq,null,1)).FirstOrDefault();
+            if (rec != null)
+            {
+                async Task<(SequencedEntity a, long)> Selector(SequencedEntity a)
+                {
+                    return (a, await _bartender.SequenceGetter.GetSequenceFor(a.RType, a.RKey, token));
+                }
+
+                foreach (var valueTuple in await Task.WhenAll(
+                             GetEntitiesFromRecord(rec).Select(a=>Selector(a))))
+                {
+                    var (a, b) = valueTuple;
+                    _entries[a] = b;
+                }
+            }
+        }
+
+        protected async ValueTask ReInit(CancellationToken token)
+        {
+            await CurrentSequenceSelf(token);
+            await RefreshOthers(token);
+            _seqState = SequenceState.Initted;
+        }
+        public async ValueTask<IReadOnlyList<(SequencedEntity, long)>> KnownSequences(CancellationToken token = default)
+        {
+            if (_seqState == SequenceState.NotInitted)
+            {
+                await ReInit(token);
+            }
+
+            var retSet = new List<(SequencedEntity, long)>(_entries.Count + 1);
+            retSet.Add((Self,currentSeq));
+            retSet.AddRange(_entries.Select(static kv => (kv.Key, kv.Value)));
+            return retSet;
+        }
+
+        protected abstract IEnumerable<SequencedEntity> GetEntitiesFromRecord(T rec);
+    }
+
+    public abstract class AutoRunnableSequencingMultiOutHandler<TPubReq, T,TInput>
+        : SequencingBartenderHandlerMultiOut<TPubReq, T> where TPubReq : IPublishRequest where T : TypedKeyedSequencedRow
+    {
+        protected AutoRunnableSequencingMultiOutHandler(Bartender<T> bartender, SequencedEntity self) : base(bartender, self)
+        {
+        }
+
+        public abstract ValueTask ProcessInput(TInput input);
+    }
+    
+    public abstract class PublishingAutoRunnableSequencingMultiOutHandler<TPubReq, T,TInput,TLive>
+        : AutoRunnableSequencingMultiOutHandler<TPubReq, T,TInput> 
+        where TPubReq : IPublishRequest 
+        where T : TypedKeyedSequencedRow 
+        where TLive : ISequencedTypedMessage
+    {
+        private readonly IPublisher<TLive> _pub;
+
+        protected PublishingAutoRunnableSequencingMultiOutHandler(
+            Bartender<T> bartender,
+            IPublisher<TLive> pub,
+            SequencedEntity self) 
+            : base(bartender, self)
+        {
+            _pub = pub;
+        }
+
+        protected override async ValueTask PostWriteSuccess(IReadOnlyList<T> outVars, CancellationToken token)
+        {
+            var r = await ChangeSavedToLive(outVars, token);
+            await _pub.PublishSet(r);
+        }
+
+        protected abstract ValueTask<IEnumerable<TLive>> ChangeSavedToLive(IReadOnlyList<T> list, CancellationToken token);
+    }
+
+    [MessagePackObject(true)]
+    public record MPSequencedMessageWithHeader(
+        string RType,
+        string RKey,
+        long Sequence,
+        string Serializer,
+        string Descriptor,
+        ReadOnlyMemory<byte> Data,
+        IReadOnlyDictionary<string, string> Headers) : ISequencedTypedMessage;
+
+    public record MPSequencedMessageFromHeader<TMsg>(
+        string RType,
+        string RKey,
+        long Sequence,
+        string Serializer,
+        string Descriptor,
+        ReadOnlyMemory<byte> Data,
+        IReadOnlyDictionary<string, string> Headers,
+        TMsg MainData) : MPSequencedMessageWithHeader(RType, RKey, Sequence, Serializer, Descriptor, Data, Headers),
+        ISequencedTypedMessage<TMsg>;
+
+    public interface IPublisher<TLive> where TLive : ISequencedTypedMessage
+    {
+        ValueTask Announce(SequencedEntity entity, long current);
+        ValueTask AnnounceSet(IEnumerable<(SequencedEntity, long)> toAnnounce);
+        ValueTask PublishSet(IEnumerable<TLive> messages);
     }
 
     /// <summary>
@@ -341,8 +552,6 @@ namespace GlutenFree.ShotGlass.Stiff
         where TRecord : TypedKeyedSequencedRow
     {
         private readonly ChannelReader<Carrier<TRecord>> _reader;
-        // This is useful later...
-        // ReSharper disable once NotAccessedField.Local
         private long _lastSeq;
         private readonly Func<TRecord, TOut> _map;
 
@@ -353,8 +562,12 @@ namespace GlutenFree.ShotGlass.Stiff
         }
         public override bool TryRead(out TOut item)
         {
-            while (_reader.TryRead(out var cItem) && cItem.CarrierType != CarrierType.Ignore)
+            while (_reader.TryRead(out var cItem))
             {
+                if (cItem.CarrierType == CarrierType.Ignore)
+                {
+                    continue;
+                }
                 var tItem = cItem.GetValueOrThrow();
                 _lastSeq = tItem.RSequenceNum;
                 item = _map(tItem);
@@ -956,239 +1169,7 @@ namespace GlutenFree.ShotGlass.Stiff
                     seed, aggregate));
         }
     }
-
-    #region streams hackery
-    public sealed class
-        BatchWeightWithContext<TIn, TOut> : GraphStage<FlowShape<TIn, TOut>>
-    {
-        #region internal classes
-
-        private sealed class Logic : InAndOutGraphStageLogic
-        {
-            private readonly FlowShape<TIn, TOut> _shape;
-            private readonly BatchWeightWithContext<TIn, TOut> _stage;
-            private readonly Akka.Streams.Supervision.Decider _decider;
-            private Akka.Util.Option<TOut> _aggregate;
-            private long _left;
-            private Akka.Util.Option<TIn> _pending;
-
-            public Logic(Attributes inheritedAttributes,
-                BatchWeightWithContext<TIn, TOut> stage) : base(stage.Shape)
-            {
-                _shape = stage.Shape;
-                _stage = stage;
-                var attr = inheritedAttributes
-                    .GetAttribute<ActorAttributes.SupervisionStrategy>(null);
-                _decider = attr != null
-                    ? attr.Decider
-                    : Deciders.StoppingDecider;
-                _left = stage._max;
-
-                SetHandlers(_shape.Inlet, _shape.Outlet, this);
-            }
-
-            public override void OnPush()
-            { 
-                var element = Grab(_shape.Inlet);
-                var cost =
-                    _stage._costFunc(element, _aggregate.GetOrElse(default));
-                if (!_aggregate.HasValue)
-                {
-                    try
-                    {
-                        _aggregate = _stage._seed(element);
-                        _left -= cost;
-                    }
-                    catch (Exception ex)
-                    {
-                        switch (_decider(ex))
-                        {
-                            case Directive.Stop:
-                                FailStage(ex);
-                                break;
-                            case Directive.Restart:
-                                RestartState();
-                                break;
-                            case Directive.Resume:
-                                break;
-                        }
-                    }
-                }
-                else if (_left < cost)
-                    _pending = element;
-                else
-                {
-                    try
-                    {
-                        _aggregate =
-                            _stage._aggregate(_aggregate.Value, element);
-                        _left -= cost;
-                    }
-                    catch (Exception ex)
-                    {
-                        switch (_decider(ex))
-                        {
-                            case Directive.Stop:
-                                FailStage(ex);
-                                break;
-                            case Directive.Restart:
-                                RestartState();
-                                break;
-                            case Directive.Resume:
-                                break;
-                        }
-                    }
-                }
-
-                if (IsAvailable(_shape.Outlet))
-                    Flush();
-                if (!_pending.HasValue)
-                    Pull(_shape.Inlet);
-            }
-
-            public override void OnUpstreamFinish()
-            {
-                if (!_aggregate.HasValue)
-                    CompleteStage();
-            }
-
-            public override void OnPull()
-            {
-                if (!_aggregate.HasValue)
-                {
-                    if (IsClosed(_shape.Inlet))
-                        CompleteStage();
-                    else if (!HasBeenPulled(_shape.Inlet))
-                        Pull(_shape.Inlet);
-                }
-                else if (IsClosed(_shape.Inlet))
-                {
-                    Push(_shape.Outlet, _aggregate.Value);
-                    if (!_pending.HasValue)
-                        CompleteStage();
-                    else
-                    {
-                        try
-                        {
-                            _aggregate = _stage._seed(_pending.Value);
-                        }
-                        catch (Exception ex)
-                        {
-                            switch (_decider(ex))
-                            {
-                                case Directive.Stop:
-                                    FailStage(ex);
-                                    break;
-                                case Directive.Restart:
-                                    RestartState();
-                                    if (!HasBeenPulled(_shape.Inlet))
-                                        Pull(_shape.Inlet);
-                                    break;
-                                case Directive.Resume:
-                                    break;
-                            }
-                        }
-
-                        _pending = Akka.Util.Option<TIn>.None;
-                    }
-                }
-                else
-                {
-                    Flush();
-                    if (!HasBeenPulled(_shape.Inlet))
-                        Pull(_shape.Inlet);
-                }
-            }
-
-            private void Flush()
-            {
-                if (_aggregate.HasValue)
-                {
-                    Push(_shape.Outlet, _aggregate.Value);
-                    _left = _stage._max;
-                }
-
-                if (_pending.HasValue)
-                {
-                    try
-                    {
-                        _aggregate = _stage._seed(_pending.Value);
-                        _left -= _stage._costFunc(_pending.Value, default);
-                        _pending = Akka.Util.Option<TIn>.None;
-                    }
-                    catch (Exception ex)
-                    {
-                        switch (_decider(ex))
-                        {
-                            case Directive.Stop:
-                                FailStage(ex);
-                                break;
-                            case Directive.Restart:
-                                RestartState();
-                                break;
-                            case Directive.Resume:
-                                _pending = Akka.Util.Option<TIn>.None;
-                                break;
-                        }
-                    }
-                }
-                else
-                    _aggregate = Akka.Util.Option<TOut>.None;
-            }
-
-            public override void PreStart() => Pull(_shape.Inlet);
-
-            private void RestartState()
-            {
-                _aggregate = Akka.Util.Option<TOut>.None;
-                _left = _stage._max;
-                _pending = Akka.Util.Option<TIn>.None;
-            }
-        }
-
-        #endregion
-
-        private readonly long _max;
-        private readonly Func<TIn, TOut?, long> _costFunc;
-        private readonly Func<TIn, TOut> _seed;
-        private readonly Func<TOut, TIn, TOut> _aggregate;
-
-        /// <summary>
-        /// TBD
-        /// </summary>
-        /// <param name="max">TBD</param>
-        /// <param name="costFunc">TBD</param>
-        /// <param name="seed">TBD</param>
-        /// <param name="aggregate">TBD</param>
-        public BatchWeightWithContext(long max, Func<TIn, TOut?, long> costFunc,
-            Func<TIn, TOut> seed, Func<TOut, TIn, TOut> aggregate)
-        {
-            _max = max;
-            _costFunc = costFunc;
-            _seed = seed;
-            _aggregate = aggregate;
-
-            var inlet = new Inlet<TIn>("Batch.in");
-            var outlet = new Outlet<TOut>("Batch.out");
-
-            Shape = new FlowShape<TIn, TOut>(inlet, outlet);
-        }
-
-        /// <summary>
-        /// TBD
-        /// </summary>
-        public override FlowShape<TIn, TOut> Shape { get; }
-
-        /// <summary>
-        /// TBD
-        /// </summary>
-        /// <param name="inheritedAttributes">TBD</param>
-        /// <returns>TBD</returns>
-        protected override GraphStageLogic CreateLogic(
-            Attributes inheritedAttributes)
-            => new Logic(inheritedAttributes, this);
-    }
-#endregion
+    
     public sealed class SequenceRequest
     {
         public SequenceRequest(string type, string key)
@@ -1212,6 +1193,8 @@ namespace GlutenFree.ShotGlass.Stiff
         private readonly string TableName;
         private readonly IMaterializer Materializer;
         private Task<Done> Completion;
+        private readonly Func<IEnumerable<T>, ValueTask>? _afterSave;
+        private readonly Func<IEnumerable<T>, ValueTask>? _afterCompletion;
 
         public async ValueTask WriteJournalRowsAsync(List<T> rowSet,
             CancellationToken token = default)
@@ -1261,10 +1244,14 @@ namespace GlutenFree.ShotGlass.Stiff
         }
 
         public BatchQueue(IDataConnectionFactory factory, int bufferSize,
-            int batchSize, int maxDop, IMaterializer materializer)
+            int batchSize, int maxDop, IMaterializer materializer,
+            Func<IEnumerable<T>, ValueTask>? afterSave = null,
+            Func<IEnumerable<T>, ValueTask>? afterCompletion = null)
         {
             Materializer = materializer;
             _factory = factory;
+            _afterSave = afterSave;
+            _afterCompletion = afterCompletion;
             (WriteQueue,Completion) =  Source
                 .Channel<WriteQueueEntry<T>>(bufferSize, false,
                     BoundedChannelFullMode.Wait)
@@ -1305,8 +1292,22 @@ namespace GlutenFree.ShotGlass.Stiff
                                 }
                             }
                             await WriteJournalRowsAsync(writeSet);
+                            
+                            
+                            if (_afterCompletion != null)
+                            {
+                                await _afterCompletion(writeSet);
+                            }
+                            
                             foreach (var e in entrySet)
+                            {
                                 e.Completion.TrySetResult(Done.Instance);
+                            }
+
+                            if (_afterSave != null)
+                            {
+                                await _afterSave(writeSet);
+                            }
                         }
                         catch (Exception e)
                         {

@@ -10,7 +10,7 @@ public class CompositonEx
 
 public class ReleasableArray<T> : IDisposable
 {
-    private bool isDisposed;
+    private int isDisposed;
     private readonly ArrayPool<T> _holdingPool;
     private readonly T[] array;
 
@@ -18,9 +18,8 @@ public class ReleasableArray<T> : IDisposable
 
     public void Dispose()
     {
-        if (isDisposed == false)
+        if (Interlocked.CompareExchange(ref isDisposed, 1, 0)==1)
         {
-            if (Interlocked.(ref isDisposed, true, false))
             if (_holdingPool != null)
             {
                 _holdingPool.Return(array);

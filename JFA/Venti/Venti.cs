@@ -1,10 +1,12 @@
 ﻿using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Faster.Map;
 using MessagePack;
 using MessagePack.Formatters;
+using NATS.Client.Core;
 
 namespace JFA.Venti;
 
@@ -53,6 +55,113 @@ public class VentiMainHandler
     
 }
 
+public interface ISubscriber<TKey,T>
+{
+    TKey Key { get; set; }
+    long CurrentSeq { get; }
+    bool TryPeekMessage([NotNullWhen(true)]out T? item);
+    bool TryGetMessageAndIncrCounter([NotNullWhen(true)]out T? item);
+}
+
+public enum SubWaitResult
+{
+    Uninitialized,
+    Closed,
+    Message,
+    Timeout
+}
+public interface IUniquelySortable<TKey>
+{
+    TKey Key { get; set; }
+    long Seq { get; set; }
+}
+
+public class SameTypeNatsVentiSubscriber<TKey, T> : NatsVentiSubscriber<TKey, T, T> where T: IUniquelySortable<TKey>
+{
+    protected override T UnwrapNatsMsgToT(NatsMsg<T> msg)
+    {
+        return msg.Data!;
+    }
+}
+public abstract class NatsVentiSubscriber<TKey,TMsg,T> : VentiSubReader<T>, ISubscriber<TKey,T> where T : IUniquelySortable<TKey>
+{
+    private INatsConnection _connection;
+    private INatsSub<TMsg> _sub;
+    public TKey Key { get; set; }
+    public long CurrentSeq { get; private set; }
+    public Task<bool>? _readTask = null;
+    private readonly object _lockObject = new();
+    public async ValueTask Begin(TKey sub, CancellationToken token)
+    {
+        var newSub = await _connection.SubscribeCoreAsync<TMsg>(UnwrapTKeyToString(sub),
+            queueGroup: default,
+            serializer: default,
+            opts: default,
+            cancellationToken: token);
+        _sub = newSub;
+    }
+    public override ValueTask<bool> WaitForNextAsync(CancellationToken token)
+    {
+        lock (_lockObject)
+        {
+            var currT = _readTask;
+            if (currT != null)
+            {
+                return new ValueTask<bool>(currT);
+            }
+            else
+            {
+                var t = _sub.Msgs.WaitToReadAsync(token);
+                if (t.IsCompleted)
+                {
+                    return t;
+                }
+
+                currT = t.AsTask();
+                return new ValueTask<bool>(currT);
+            }
+        }
+    }
+        
+    public override bool TryPeekMessage([NotNullWhen(true)]out T? item)
+    {
+        if (_sub.Msgs.TryPeek(out var msg))
+        {
+            item = UnwrapNatsMsgToT(msg);
+            return true;
+        }
+
+        item = default!;
+        return false;
+    }
+
+    public override bool TryGetMessageAndIncrCounter([NotNullWhen(true)]out T? item)
+    {
+        lock (_lockObject)
+        {
+            if (_sub.Msgs.TryRead(out var wrappedItem))
+            {
+                item = UnwrapNatsMsgToT(wrappedItem);
+                CurrentSeq = item.Seq;
+                return true;
+            }    
+        }
+        item = default;
+        return false;
+    }
+
+    protected virtual string UnwrapTKeyToString(TKey key)
+    {
+        return key!.ToString()!;
+    }
+
+    protected abstract T UnwrapNatsMsgToT(NatsMsg<TMsg> msg);
+
+    public async ValueTask CloseAsync()
+    {
+        await _sub.DisposeAsync();
+    }
+}
 
 public abstract class VentiSubscription
 {
@@ -66,11 +175,11 @@ public abstract class VentiSubscription
     }
 }
 
-public abstract class VentiSubReader
+public abstract class VentiSubReader<T>
 {
-    public abstract ValueTask<bool> IsReady();
-    public abstract bool TryReadAndIncrement<T>(out T message);
-    public abstract bool TryPeek<T>(out T message);
+    public abstract ValueTask<bool> WaitForNextAsync(CancellationToken token);
+    public abstract bool TryGetMessageAndIncrCounter(out T? message);
+    public abstract bool TryPeekMessage(out T? message);
 }
 
 public abstract class VentiWriter

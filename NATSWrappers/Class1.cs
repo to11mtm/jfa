@@ -39,7 +39,7 @@ public readonly record struct SimpleExtData
     public SimpleExtData(bool val)
     {
         Type = SimpleExtDataType.Bool;
-        RawData = 1;
+        RawData = val ? 1 : 0;
     }
 
     public SimpleExtData(double val)
