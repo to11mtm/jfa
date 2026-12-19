@@ -257,13 +257,13 @@ namespace GlutenFree.ShotGlass.Stiff
 
             private static readonly Result<(TState, TOut)> NotYetThere = Result.Failure<(TState,TOut)>(new Exception());
             
-            private readonly SelectWithStateAsync<TState, TIn, TOut> _stage;
+            private readonly UnfoldAsyncEnumerable<TState, TIn, TOut> _stage;
             private readonly Decider _decider;
             private FixedSizeBuffer<Holder<(TState,TOut)>> _buffer;
             private readonly Action<Holder<(TState,TOut)>> _taskCallback;
             private TState _tstate;
             private bool _stateInitialized = false;
-            public Logic(Attributes inheritedAttributes, SelectWithStateAsync<TState, TIn, TOut> stage) : base(stage.Shape)
+            public Logic(Attributes inheritedAttributes, UnfoldAsyncEnumerable<TState, TIn, TOut> stage) : base(stage.Shape)
             {
                 _stage = stage;
                 var attr = inheritedAttributes.GetAttribute<ActorAttributes.SupervisionStrategy>(null);
@@ -424,7 +424,7 @@ namespace GlutenFree.ShotGlass.Stiff
         /// <summary>
         /// TBD
         /// </summary>
-        public SelectWithStateAsync(Func<TState> initialStateFunc, Func<TState,TIn, Task<(TState,TOut)>> mapFunc)
+        public UnfoldAsyncEnumerable(Func<TState> initialStateFunc, Func<TState,TIn, Task<(TState,TOut)>> mapFunc)
         {
             _initialStateFunc = initialStateFunc;
             _mapFunc = mapFunc;
@@ -628,6 +628,7 @@ namespace GlutenFree.ShotGlass.Stiff
                         }
                         
                         await _outWriter.WriteAsync(read, token);
+                        _lastSeq = read.RSequenceNum;
                     }
                 }
             }

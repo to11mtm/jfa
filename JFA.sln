@@ -76,6 +76,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Oracle.Shenanigans", "Oracl
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "JsonConfigBridge", "JsonConfigBridge\JsonConfigBridge.csproj", "{B103F56F-2232-40F1-9138-3A1C9E5F6AC4}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ShotGlass.Tests", "ShotGlass.Tests\ShotGlass.Tests.csproj", "{18249356-FD76-4D78-A658-83F1026C55B5}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -226,6 +228,10 @@ Global
 		{B103F56F-2232-40F1-9138-3A1C9E5F6AC4}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{B103F56F-2232-40F1-9138-3A1C9E5F6AC4}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{B103F56F-2232-40F1-9138-3A1C9E5F6AC4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{18249356-FD76-4D78-A658-83F1026C55B5}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{18249356-FD76-4D78-A658-83F1026C55B5}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{18249356-FD76-4D78-A658-83F1026C55B5}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{18249356-FD76-4D78-A658-83F1026C55B5}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{AA6597FF-E43E-4C7A-95E4-D18744CB0E21} = {B0829E4D-7D27-48B1-A9CB-7DD76E345ACE}
