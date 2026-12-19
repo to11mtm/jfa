@@ -163,6 +163,11 @@ namespace GlutenFree.ShotGlass.Stiff
         protected readonly Bartender<T> _bartender;
         protected SequenceState _seqState;
         protected long currentSeq;
+        /// <summary>
+        /// Guards sequence state: held while sequences are loaded, and from
+        /// assigning them until their write has finished.
+        /// </summary>
+        private protected readonly SemaphoreSlim SequenceGate = new(1, 1);
         protected readonly SequencedEntity Self;
 
         public SequencingBartenderHandlerBase(Bartender<T> bartender, SequencedEntity self)
@@ -173,6 +178,24 @@ namespace GlutenFree.ShotGlass.Stiff
         }
 
         public async ValueTask<long> CurrentSequenceSelf(CancellationToken token = default)
+        {
+            if (_seqState == SequenceState.NotInitted)
+            {
+                await SequenceGate.WaitAsync(token);
+                try
+                {
+                    return await LoadCurrentSequenceSelf(token);
+                }
+                finally
+                {
+                    SequenceGate.Release();
+                }
+            }
+
+            return currentSeq;
+        }
+
+        private protected async ValueTask<long> LoadCurrentSequenceSelf(CancellationToken token)
         {
             if (_seqState == SequenceState.NotInitted)
             {
@@ -200,28 +223,73 @@ namespace GlutenFree.ShotGlass.Stiff
             
         }
 
+        /// <remarks>
+        /// Sequences only advance once the write succeeds, so a failure leaves no gap.
+        /// Publishes on one handler therefore run one at a time;
+        /// pass several requests per call for throughput.
+        /// <para/>
+        /// <see cref="PostWriteSuccess"/> runs after the next publish is allowed in,
+        /// so it may publish again.
+        /// </remarks>
         public async ValueTask PublishMessagesAsync(IReadOnlyList<TPubReq> requests, CancellationToken token = default)
         {
-            if (_seqState == SequenceState.NotInitted)
-            {
-                await ReInit(token);
-            }
             var outVars = new List<T>(requests.Count);
-            foreach (var r in requests)
+            await SequenceGate.WaitAsync(token);
+            try
             {
-                var rec = PubReqToRecord(r);
-                if (r.EntityInfo == Self)
+                if (_seqState == SequenceState.NotInitted)
                 {
-                    rec.RSequenceNum = ++currentSeq;   
+                    await ReInit(token);
                 }
-                else
+
+                var nextSelf = currentSeq;
+                var nextOthers = new Dictionary<SequencedEntity, long>();
+                foreach (var r in requests)
                 {
-                    rec.RSequenceNum = _entries.AddOrUpdate(r.EntityInfo, 1, static (a, b) => b + 1);
+                    var rec = PubReqToRecord(r);
+                    if (r.EntityInfo == Self)
+                    {
+                        rec.RSequenceNum = ++nextSelf;
+                    }
+                    else
+                    {
+                        if (!nextOthers.TryGetValue(r.EntityInfo, out var seq) &&
+                            !_entries.TryGetValue(r.EntityInfo, out seq))
+                        {
+                            // Not known here, but it may already have events.
+                            seq = await _bartender.SequenceGetter.GetSequenceFor(
+                                r.EntityInfo.RType, r.EntityInfo.RKey, token);
+                        }
+
+                        rec.RSequenceNum = nextOthers[r.EntityInfo] = seq + 1;
+                    }
+                    outVars.Add(rec);
                 }
-                outVars.Add(rec);
+
+                try
+                {
+                    await _bartender.Writer.WriteAsync(outVars, token);
+                }
+                catch
+                {
+                    // The rows may or may not have been committed (e.g. a lost
+                    // connection), so reload from the database before publishing again.
+                    _entries.Clear();
+                    _seqState = SequenceState.NotInitted;
+                    throw;
+                }
+
+                currentSeq = nextSelf;
+                foreach (var kv in nextOthers)
+                {
+                    _entries[kv.Key] = kv.Value;
+                }
+            }
+            finally
+            {
+                SequenceGate.Release();
             }
 
-            await _bartender.Writer.WriteAsync(outVars, token);
             await PostWriteSuccess(outVars, token);
         }
 
@@ -250,9 +318,10 @@ namespace GlutenFree.ShotGlass.Stiff
             }
         }
 
+        /// <remarks>Reads and replaces sequence state; only call while no publish is running.</remarks>
         protected async ValueTask ReInit(CancellationToken token)
         {
-            await CurrentSequenceSelf(token);
+            await LoadCurrentSequenceSelf(token);
             await RefreshOthers(token);
             _seqState = SequenceState.Initted;
         }
@@ -260,7 +329,18 @@ namespace GlutenFree.ShotGlass.Stiff
         {
             if (_seqState == SequenceState.NotInitted)
             {
-                await ReInit(token);
+                await SequenceGate.WaitAsync(token);
+                try
+                {
+                    if (_seqState == SequenceState.NotInitted)
+                    {
+                        await ReInit(token);
+                    }
+                }
+                finally
+                {
+                    SequenceGate.Release();
+                }
             }
 
             var retSet = new List<(SequencedEntity, long)>(_entries.Count + 1);
@@ -426,7 +506,7 @@ namespace GlutenFree.ShotGlass.Stiff
         {
             return new BatchQueue<T>(_factory, bufferSize, batchSize,
                 maxDop.GetValueOrDefault(Environment.ProcessorCount),
-                _materializer);
+                _materializer, tableName: tableName);
         }
             
         public static ShotGlassRack ViaStatic(IDataConnectionFactory factory)
@@ -853,7 +933,7 @@ namespace GlutenFree.ShotGlass.Stiff
                         if (results.Count > 0)
                         {
                             currStart = results[results.Count - 1].RSequenceNum + 1;
-                            notDone = currStart > endAt;
+                            notDone = endAt == null || currStart <= endAt;
                         }
                         else
                         {
@@ -948,7 +1028,7 @@ namespace GlutenFree.ShotGlass.Stiff
                 {
                     query = query.Where(t => t.RSequenceNum <= argEndAt);
                 }
-                return await query.Take(maxBatch).ToListAsync();
+                return await query.OrderBy(r=>r.RSequenceNum).Take(maxBatch).ToListAsync();
             }
         }
 
@@ -1008,7 +1088,7 @@ namespace GlutenFree.ShotGlass.Stiff
                         try
                         {
                             token.ThrowIfCancellationRequested();
-                            if (c.startAt <= c.endAt)
+                            if (c.endAt == null || c.startAt <= c.endAt)
                             {
                                 var results = await RunQuery(c.type,c.key, c.startAt,
                                     c.endAt,
@@ -1190,7 +1270,7 @@ namespace GlutenFree.ShotGlass.Stiff
     {
         private readonly ChannelWriter<WriteQueueEntry<T>> WriteQueue;
         private readonly IDataConnectionFactory _factory;
-        private readonly string TableName;
+        private readonly string? TableName;
         private readonly IMaterializer Materializer;
         private Task<Done> Completion;
         private readonly Func<IEnumerable<T>, ValueTask>? _afterSave;
@@ -1239,6 +1319,9 @@ namespace GlutenFree.ShotGlass.Stiff
                     {
                         throw new AggregateException(e, exception);
                     }
+
+                    // Callers must see the failure, or they treat the rows as saved.
+                    throw;
                 }
             }
         }
@@ -1246,8 +1329,10 @@ namespace GlutenFree.ShotGlass.Stiff
         public BatchQueue(IDataConnectionFactory factory, int bufferSize,
             int batchSize, int maxDop, IMaterializer materializer,
             Func<IEnumerable<T>, ValueTask>? afterSave = null,
-            Func<IEnumerable<T>, ValueTask>? afterCompletion = null)
+            Func<IEnumerable<T>, ValueTask>? afterCompletion = null,
+            string? tableName = null)
         {
+            TableName = tableName;
             Materializer = materializer;
             _factory = factory;
             _afterSave = afterSave;
@@ -1274,22 +1359,22 @@ namespace GlutenFree.ShotGlass.Stiff
                         {
                             List<T> writeSet = new List<T>();
                             var entrySet = promisesAndRows.Entries;
-                            //Go -backwards- here,
-                            //Otherwise Remove has pathological copy behavior.
-                            for (var i = entrySet.Count-1;
-                                 i > 0;
-                                 i--)
+                            //RemoveAll compacts in a single pass and keeps
+                            //the remaining entries in the order they arrived.
+                            entrySet.RemoveAll(static t =>
                             {
-                                var t = entrySet[i];
-                                if (t.Token.IsCancellationRequested)
-                                {
-                                    t.Completion.TrySetCanceled(t.Token);
-                                    entrySet.RemoveAt(i);
-                                }
-                                else
-                                {
-                                    writeSet.AddRange(t.Rows);
-                                }
+                                if (!t.Token.IsCancellationRequested)
+                                    return false;
+                                t.Completion.TrySetCanceled(t.Token);
+                                return true;
+                            });
+                            if (entrySet.Count == 0)
+                            {
+                                return NotUsed.Instance;
+                            }
+                            foreach (var t in entrySet)
+                            {
+                                writeSet.AddRange(t.Rows);
                             }
                             await WriteJournalRowsAsync(writeSet);
                             
